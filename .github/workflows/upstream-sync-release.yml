@@ -83,7 +83,16 @@ jobs:
             git restore --source="$before" --staged --worktree -- .github/workflows
             test -z "$(git ls-files -u)"
             # Upstream CreativePanels.tsx has a trailing blank line; keep upstream formatting.
-            git -c core.whitespace=-blank-at-eof diff --cached --check
+            # License texts and a nested patch must remain byte-for-byte upstream.
+            # Exempt only verified upstream blobs; still check all downstream edits.
+            paths=(.)
+            for p in licences/webkitgtk/LICENSE-LGPL-2.1.txt licences/webkitgtk/LICENSE-LGPL-2.txt scripts/legacy-onnx-no-avx2.patch; do
+              if git cat-file -e "$upstream_sha:$p" &&
+                 [[ "$(git rev-parse ":$p")" = "$(git rev-parse "$upstream_sha:$p")" ]]; then
+                paths+=(":(exclude,literal)$p")
+              fi
+            done
+            git -c core.whitespace=-blank-at-eof diff --cached --check -- "${paths[@]}"
             git commit -m "chore(sync): merge upstream $upstream_sha preserving portable paths"
             git push origin HEAD:main
             changed=true
