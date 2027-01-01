@@ -133,6 +133,25 @@ fn shadows_linked(e: f32, shadows: f32, highlights: f32, offset: f32) -> f32 {
     return own + (link - 1.0) * hs_curve(e + P(T_SHADOWS_HIGHLIGHTS_PLUS_LOCAL) * offset, shadows, sm, false) + mid;
 }
 
+// pipeline::astro_shadows
+fn astro_shadows(e: f32, shadows: f32, offset: f32) -> f32 {
+    let sky = P(T_ASTRO_SKY);
+    let a = shadows / 100.0;
+    let area = e + 0.6 * offset;
+    if a > 0.0 {
+        let nebula = ramp(area, sky + 0.15, sky + 1.3) * (1.0 - ramp(area, sky + 1.2, sky + 5.4));
+        return 1.7 * a * min(nebula, ramp(e, sky + 0.15, sky + 0.9));
+    }
+    return 1.5 * a * (1.0 - ramp(area, sky, sky + 4.0));
+}
+
+// pipeline::mask_astro_shadows
+fn mask_astro_shadows(c: vec3f, amount: f32, offset: f32) -> vec3f {
+    let l = luma(c);
+    if amount == 0.0 || l <= 1e-7 { return c; }
+    return c * exp2(astro_shadows(log2(l / 0.18), clamp(amount, -150.0, 150.0), offset));
+}
+
 // pipeline::highlights_plus_ease
 fn highlights_plus_ease(lift: f32, lifted: f32, highlights: f32) -> f32 {
     let o = T_HIGHLIGHTS_PLUS_EASE;
@@ -256,7 +275,9 @@ fn tone_chain(s: Tone, c: Chain, e0: f32) -> vec2f {
         let lift = strength(s.highlights, P(T_HIGHLIGHTS_PLUS), P(T_HIGHLIGHTS_MINUS))
             * (highlights_weight(band_pos(c, e + c.at_hi), s.highlights > 0.0) + P(T_HIGHLIGHTS_GLOBAL) * ramp(c.key, P(T_HIGHLIGHTS_GLOBAL_FROM), P(T_HIGHLIGHTS_GLOBAL_FROM) + max(P(T_HIGHLIGHTS_GLOBAL_WIDTH), 0.1)));
         e += lift - highlights_plus_ease(lift, e + lift, s.highlights);
-        if on(T_SHADOWS_ADAPTIVE) {
+        if on(T_ASTRO_SHADOWS) {
+            e += astro_shadows(e, s.shadows, c.offset);
+        } else if on(T_SHADOWS_ADAPTIVE) {
             e += shadows_linked(e, s.shadows, s.highlights, c.offset);
         } else {
         var sh = s.shadows;
@@ -431,18 +452,19 @@ fn contrast_at(c0: vec3f, amount: f32, key: f32) -> vec3f {
 
 // pipeline::contrast_and_tone
 fn contrast_and_tone(lit: vec3f, s: Tone, offset: f32, key: f32, span: f32) -> vec3f {
+    // The sliders before Contrast and after it (all at 0: `tone_bands_span` changes nothing).
+    var before = Tone(s.contrast, 0.0, 0.0, 0.0, 0.0);
+    var after = s;
     if P(T_CONTRAST_AFTER_TONE) > 1.5 {
-        var wb = s;
-        wb.highlights = 0.0;
-        wb.shadows = 0.0;
-        var hs = s;
-        hs.whites = 0.0;
-        hs.blacks = 0.0;
-        return tone_bands_span(contrast_at(tone_bands_span(lit, wb, offset, key, span), s.contrast, key), hs, offset, key, span);
+        before.whites = s.whites;
+        before.blacks = s.blacks;
+        after.whites = 0.0;
+        after.blacks = 0.0;
     } else if P(T_CONTRAST_AFTER_TONE) > 0.5 {
-        return contrast_at(tone_bands_span(lit, s, offset, key, span), s.contrast, key);
+        after = before;
+        before = s;
     }
-    return tone_bands_span(contrast_at(lit, s.contrast, key), s, offset, key, span);
+    return tone_bands_span(contrast_at(tone_bands_span(lit, before, offset, key, span), s.contrast, key), after, offset, key, span);
 }
 
 // pipeline::look_hsv

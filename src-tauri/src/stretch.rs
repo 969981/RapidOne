@@ -93,6 +93,16 @@ pub struct StretchParams {
     /// Iris stack the nebula's changed by a tenth of the noise, nothing to see), so the second stays 0.
     pub deblur_stars: f32,
     pub deblur_nebula: f32,
+    /// RC Astro's tools in place of ours (Chris, 25 Dec; `rcastro`), each on its own. Noise: NoiseXTerminator at
+    /// `rc_noise_strength` (0..100). Stars: StarXTerminator for StarNet. Deblur: BlurXTerminator on the whole picture,
+    /// its stars (0..100), halos (-100..100) and nebula (0..100) amounts.
+    pub rc_noise: bool,
+    pub rc_noise_strength: f32,
+    pub rc_stars: bool,
+    pub rc_deblur: bool,
+    pub rc_blur_stars: f32,
+    pub rc_blur_halos: f32,
+    pub rc_blur_nebula: f32,
     /// Combine for separate mono stacks (mono narrowband, Chris 8 Dec): the Ha, OIII and (optional) SII
     /// stacks, all stacked onto one grid. With Ha and OIII both given, Stretch works on the three put
     /// together (`narrowband` below) instead of `path`'s own picture.
@@ -196,6 +206,23 @@ impl StretchParams {
     fn nb_late(&self) -> bool {
         self.nb_on() && !self.nb_one_stretch
     }
+    /// Whether the stars can be separated: StarNet 2 is there, or StarXTerminator is picked for it (which says so
+    /// itself when it can't run).
+    fn can_separate(&self) -> bool {
+        self.rc_stars || starnet::ready()
+    }
+    /// `rgb` (linear) with its stars taken off, by the tool picked for Stars.
+    fn take_stars_off(&self, rgb: &[f32], w: usize, h: usize) -> Result<Vec<f32>, String> {
+        if self.rc_stars {
+            return rcastro::process(rcastro::Tool::Star, rgb, w, h, &[]);
+        }
+        starnet::starless_opts(rgb, w, h, self.starnet_upsample, true)
+    }
+    /// Which tool and mode a kept starless copy came from (StarNet's names unchanged, so copies kept before RC Astro
+    /// are still used).
+    fn separator(&self) -> String {
+        if self.rc_stars { "sxt".into() } else { self.starnet_upsample.to_string() }
+    }
 }
 
 impl Default for StretchParams {
@@ -236,6 +263,13 @@ impl Default for StretchParams {
             starnet_upsample: false,
             deblur_stars: 0.0,
             deblur_nebula: 0.0,
+            rc_noise: false,
+            rc_noise_strength: 0.0,
+            rc_stars: false,
+            rc_deblur: false,
+            rc_blur_stars: 0.0,
+            rc_blur_halos: 0.0,
+            rc_blur_nebula: 0.0,
             preview_neutral: false,
             vivid: 1.0,
             nb_ha: None,
@@ -633,17 +667,27 @@ fn apply_mix(m: &Mix, rgb: &mut [f32]) {
     // A lift (k above 1) only goes on what's above the line's sky (Chris, 9 Dec: "lifts its signal above its
     // own sky"); below it the line keeps its recorded depth. Lifting the dark side too sank a lifted line under
     // the others wherever the nebula is darker than the sky's middle (10 Dec: Ha up turned the dark gulf pink).
-    let lift = |d: f32, k: f32| if d > 0.0 || !m.above_only { d * k } else { d * k.min(1.0) };
+    // On the stretched channels (`above_only`) a lift eases into white (`ease_white`).
+    let lift = |d: f32, c: usize| {
+        let k = m.k[c];
+        if !m.above_only {
+            d * k
+        } else if d > 0.0 && k > 1.0 {
+            ease_white(m.base + d * k, m.base + k * (1.0 - m.med[c])) - m.base
+        } else {
+            d * k.min(1.0)
+        }
+    };
     if m.blend {
         for q in rgb.chunks_exact_mut(3) {
-            let [h, o, s]: [f32; 3] = std::array::from_fn(|c| (m.base + lift(q[c] - m.med[c], m.k[c])).clamp(0.0, 1.0));
+            let [h, o, s]: [f32; 3] = std::array::from_fn(|c| (m.base + lift(q[c] - m.med[c], c)).clamp(0.0, 1.0));
             let out = blend_px(h, o, s, m.sho);
             q.copy_from_slice(&out);
         }
         return;
     }
     for q in rgb.chunks_exact_mut(3) {
-        let s: [f32; 3] = std::array::from_fn(|c| lift(q[c] - m.med[c], m.k[c]));
+        let s: [f32; 3] = std::array::from_fn(|c| lift(q[c] - m.med[c], c));
         let (r, g, b) = if m.sho { (s[2], s[0], s[1]) } else { (s[0], s[1], s[1]) };
         q[0] = (m.base + r).max(0.0);
         q[1] = (m.base + g).max(0.0);
@@ -701,7 +745,11 @@ fn apply_mix_scaled(m: &Mix, rgb: &mut [f32], w: usize, h: usize, scale: f32, zo
                 Some(b) if z > 0.0 => s * (1.0 - z) + b[i].min(*s) * z,
                 _ => *s,
             };
-            px[c] += (k - 1.0) * base * wgt;
+            let extra = (k - 1.0) * base * wgt;
+            let d = px[c] - m.med[c];
+            // Eased into white by this pixel's own lift: one left as recorded (a star) stays as it is.
+            let own = if d > 0.0 { (1.0 + extra / d).min(k) } else { k };
+            px[c] = ease_white(px[c] + extra, m.med[c] + own * (1.0 - m.med[c]));
         }
     }
     let flat = Mix { k: std::array::from_fn(|c| m.k[c].min(1.0)), ..*m };
@@ -1552,6 +1600,33 @@ fn mtf(m: f32, x: f32) -> f32 {
 }
 
 
+/// Where a lifted brightness starts to ease into white; below it a lift is exactly as set.
+const EASE_FROM: f32 = 0.5;
+
+/**
+ * Highlight protection (Chris, 27 Dec: Ha and OIII up cut M 42's core off at flat white, gone from the 32-bit
+ * TIFF too): a value `y` brightened by a slider, eased into white instead of cut off there. `top` is what the
+ * same lift makes of white itself (above 1: the lift would clip). Up to `EASE_FROM` nothing changes; from there
+ * a smooth curve (the same slope where it starts) reaches 1 only at `top`, so what was apart stays apart.
+ */
+fn ease_white(y: f32, top: f32) -> f32 {
+    if top <= 1.0 || y <= EASE_FROM {
+        return y;
+    }
+    let s = (top - EASE_FROM) / (1.0 - EASE_FROM);
+    let u = ((y - EASE_FROM) / (top - EASE_FROM)).min(1.0);
+    EASE_FROM + (1.0 - EASE_FROM) * s * u / (1.0 + (s - 1.0) * u)
+}
+
+/// `x` lifted `k` times above `sky` only, eased into white.
+fn lift_above(x: f32, sky: f32, k: f32) -> f32 {
+    if x > sky {
+        ease_white(sky + k * (x - sky), sky + k * (1.0 - sky)).min(1.0)
+    } else {
+        x
+    }
+}
+
 /**
  * The six presets, all the standard STF (Chris, 7 Dec: "as close to standard as possible"): Normal is
  * STF linked (each channel's median and noise averaged into one black point and midtones for all three,
@@ -1640,7 +1715,7 @@ fn slider_target(target: f32, v: f32) -> f32 {
 }
 
 /// Whites act on the stretched picture (Chris, 7 Dec: on the linear data they did nothing, as only star
-/// cores are that bright there): the output divided by 1.4 (0) .. 1 (50) .. 0.6 (100), clipped at white.
+/// cores are that bright there): the output divided by 1.4 (0) .. 1 (50) .. 0.6 (100), eased into white (`ease_white`).
 fn slider_white_gain(v: f32) -> f32 {
     let v = v.clamp(0.0, 100.0);
     let t = if v >= 50.0 { 1.0 - 0.4 * (v - 50.0) / 50.0 } else { 1.0 + 0.4 * (50.0 - v) / 50.0 };
@@ -1658,7 +1733,7 @@ fn stretch_with_levels(s: &Stretch, rgb: &[f32], blacks: f32, mids: f32, whites:
     let mut out = stretch_core(s, rgb, blacks, mids);
     if gain != 1.0 {
         for x in out.iter_mut() {
-            *x = (*x * gain).min(1.0);
+            *x = ease_white(*x * gain, gain).min(1.0);
         }
     }
     out
@@ -1727,7 +1802,7 @@ fn done_levels(v: &[f32], sky: f32, black: f32, mids: f32, whites: f32) -> Vec<f
     let want = slider_target(sky_now, mids);
     let m = mtf(want, sky_now);
     let gain = slider_white_gain(whites);
-    v.iter().map(|&x| (mtf(m, ((x - lo) / span).clamp(0.0, 1.0)) * gain).min(1.0)).collect()
+    v.iter().map(|&x| ease_white(mtf(m, ((x - lo) / span).clamp(0.0, 1.0)) * gain, gain).min(1.0)).collect()
 }
 
 fn apply_stretch(s: &Stretch, rgb: &[f32]) -> Vec<f32> {
@@ -2002,6 +2077,7 @@ fn keep_newest<T>(v: &mut Vec<T>, item: T) {
 /// left behind (Chris, 9 Dec: a drag queued run after run).
 static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DETAIL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESETS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The answer for an ask overtaken by a newer one (a newer one is on its way).
 pub const SUPERSEDED: &str = "superseded";
 
@@ -2188,6 +2264,8 @@ fn broadband_star_layer(p: &StretchParams, full: bool, want: (usize, usize)) -> 
         balance: true,
         deblur_stars: 0.0,
         deblur_nebula: 0.0,
+        rc_deblur: false,
+        rc_noise: false,
         bg_ai: false,
         noise_ai: false,
         denoise: 0.0,
@@ -2311,14 +2389,17 @@ pub struct PresetThumb {
 /// each as a rough square thumbnail from the centre, with the Levels each one sets (Chris, 7 Dec).
 #[tauri::command]
 pub async fn astro_stretch_presets(path: String, params: StretchParams, ids: Vec<String>, size: u32) -> Result<Vec<PresetThumb>, String> {
+    use std::sync::atomic::Ordering;
+    let gen = PRESETS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
+        let stale = || PRESETS_GEN.load(Ordering::SeqCst) != gen;
         let path = stack_of(&path)?;
         // HOO / Hubble is its own stretch (`hoo`): each thumbnail is it at that preset's sky brightness.
-        if (params.palette == "hoo" || params.palette == "hubble") && !params.hoo_quick && starnet::ready() {
+        if (params.palette == "hoo" || params.palette == "hubble") && !params.hoo_quick && params.can_separate() {
             let mut out = Vec::new();
             for id in ids {
                 let q = StretchParams { preset: id.clone(), ..params.clone() };
-                let (fp, _) = effective(&path, &q)?;
+                let (fp, _) = effective_or(&path, &q, &stale)?;
                 let (src, w, h, _, _) = source(&fp)?;
                 let side = (w.min(h) / 2).max(16);
                 let (x0, y0) = ((w - side) / 2, (h - side) / 2);
@@ -2334,7 +2415,7 @@ pub async fn astro_stretch_presets(path: String, params: StretchParams, ids: Vec
             }
             return Ok(out);
         }
-        let (path, mut params) = effective(&path, &params)?;
+        let (path, mut params) = effective_or(&path, &params, &stale)?;
         params.preset = "none".into();
         params.levels_abs = false;
         // Warmth and Tint go on after each thumbnail's stretch, as in the main view (on the linear picture
@@ -2405,7 +2486,7 @@ pub async fn astro_stretch_preview(path: String, params: StretchParams) -> Resul
     tauri::async_runtime::spawn_blocking(move || {
         let stale = || PREVIEW_GEN.load(Ordering::SeqCst) != gen;
         let stack = stack_of(&path)?;
-        let (path, params) = effective(&stack, &params)?;
+        let (path, params) = effective_or(&stack, &params, &stale)?;
         if stale() {
             return Err(SUPERSEDED.into());
         }
@@ -2419,7 +2500,7 @@ pub async fn astro_stretch_preview(path: String, params: StretchParams) -> Resul
         let geo = Geo::whole(w, h, fw, fh);
         // The separated stars first (when they are), so the line lifts' zone round them comes from StarNet's own
         // star layer.
-        let ss = if params.starnet_preview && starnet::ready() { Some(starless_small(&stack, &path, &params, &stale)?).filter(|v| v.len() == src.len()) } else { None };
+        let ss = if params.starnet_preview && params.can_separate() { Some(starless_small(&stack, &path, &params, &stale)?).filter(|v| v.len() == src.len()) } else { None };
         let zone = ss.as_ref().filter(|_| plan.mix_late.is_some()).map(|v| star_zone_from_layer(&src, v, w, h, geo.scale));
         let mut out = apply_z(&plan, &src, ha.as_deref().map(|v| &v[..]), w, h, &geo, &params, zone.as_deref());
         let mut used = false;
@@ -2455,7 +2536,7 @@ pub async fn astro_stretch_detail(path: String, params: StretchParams, rect: [f6
         // A newer zoomed (or Fit) ask: this one's settings are left behind, so it doesn't start StarNet.
         let stale = || DETAIL_GEN.load(Ordering::SeqCst) != gen;
         let stack = stack_of(&path)?;
-        let (path, params) = effective(&stack, &params)?;
+        let (path, params) = effective_or(&stack, &params, &stale)?;
         if stale() {
             return Err(SUPERSEDED.into());
         }
@@ -2467,7 +2548,7 @@ pub async fn astro_stretch_detail(path: String, params: StretchParams, rect: [f6
         };
         let plan = measure(&src, ha_s.as_deref().map(|v| &v[..]), w, h, &full, fw, fh, &params);
         let (x0, y0, cw, ch) = unturned_part(rect, fw, fh, params.quarter);
-        let out = if params.starnet_preview && starnet::ready() {
+        let out = if params.starnet_preview && params.can_separate() {
             // The whole picture and its starless copy through the plan, cropped.
             let geo = Geo::whole(fw, fh, fw, fh);
             let sp = starless_of(&stack, &path, &params, &stale)?;
@@ -2718,7 +2799,7 @@ fn render(path: &str, params: &StretchParams) -> Result<StretchRender, String> {
     let params = &StretchParams { preview_neutral: false, ..params.clone() };
     // StarNet 2 is compulsory (Chris, 6 Dec): its Nebula and Stars are the file's two layers. Checked
     // before anything is written or moved.
-    if !starnet::ready() {
+    if !params.can_separate() {
         return Err("StarNet 2 is needed to finish: its Nebula and Stars make the 32-bit TIFF's two layers. Install it from Stretch first".into());
     }
     {
@@ -3045,7 +3126,7 @@ mod align {
     }
 
     fn seiza(args: &[&std::ffi::OsStr]) -> Result<String, String> {
-        let res = std::process::Command::new(crate::astro::seiza_bin()).args(args).output().map_err(|e| format!("couldn't start seiza to line up the stacks: {e}"))?;
+        let res = crate::astro::seiza_command().args(args).output().map_err(|e| format!("couldn't start seiza to line up the stacks: {e}"))?;
         let all = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
         if !res.status.success() {
             let last = all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("stopped").to_string();
@@ -4259,6 +4340,9 @@ pub fn is_fits_file(path: &Path) -> bool {
 // StarNet 2
 // ---------------------------------------------------------------------------------------------
 
+/// RC Astro's tools, bought and installed by the user (Chris, 25 Dec).
+pub mod rcastro;
+
 pub mod starnet {
     //! StarNet 2 (Mikita Misiura, starnetastro.com), downloaded on demand from its official site and run
     //! as its own program. Its licence (revision 2026-09-07, section 2) allows an app to "help users
@@ -5217,6 +5301,12 @@ pub mod graxpert {
 /// they're on (each kept, so moving a later slider doesn't run them again), and the settings with our own
 /// Gradient and Reduce left out where GraXpert does that step.
 fn effective(path: &str, p: &StretchParams) -> Result<(String, StretchParams), String> {
+    effective_or(path, p, &|| false)
+}
+
+/// `effective`, giving up (`SUPERSEDED`) before it starts one of RC Astro's runs when a newer ask has come (`stale`):
+/// theirs run again at every strength, so a dragged slider would otherwise queue one for each step.
+fn effective_or(path: &str, p: &StretchParams, stale: &dyn Fn() -> bool) -> Result<(String, StretchParams), String> {
     let mut q = p.clone();
     let mut cur = path.to_string();
     // A narrowband set with its broadband stack, Natural (Chris, 9 Dec: every Combine case): the broadband
@@ -5292,7 +5382,7 @@ fn effective(path: &str, p: &StretchParams) -> Result<(String, StretchParams), S
     // Deblur flipped the picture).
     let mut top_down = nb_top_down.unwrap_or_else(|| rows_top_down(Path::new(&cur)));
     // The picture before Grad remove: what the kept stars belong to (with Noise's settings and StarNet's mode).
-    let start = cur.clone();
+    let mut start = cur.clone();
     let mut before_denoise: Option<String> = None;
     // Gradient is the amount with GraXpert too (Chris, 7 Dec: back to 0 must show the stack as it was):
     // 0 runs nothing; otherwise GraXpert's result, mapped back to the stack's own units, blended in.
@@ -5306,7 +5396,25 @@ fn effective(path: &str, p: &StretchParams) -> Result<(String, StretchParams), S
     // The picture the stars come off: after Grad remove and Noise, before Deblur (Chris, 9 Dec: Grad remove,
     // Noise, Stars, Deblur, Colour, Stretch), so a Deblur change never runs StarNet: the stars layer is then the
     // deblurred picture less this one's starless copy.
-    if p.noise_ai && graxpert::ready() {
+    // BlurXTerminator (Chris, 25 Dec) goes here, not where our Deblur is: RC Astro ask for it on the linear picture
+    // before any noise reduction (their FAQ), and it works on the whole picture, not the separated stars. The stars
+    // are then the sharpened picture's, so they're found again when it (or Grad remove before it) changes.
+    if let Some(args) = p.rc_deblur.then(|| rcastro::blur_args(p.rc_blur_stars * 0.007, p.rc_blur_halos * 0.005, p.rc_blur_nebula * 0.01)).flatten() {
+        cur = rcastro::run(rcastro::Tool::Blur, &cur, &args, stale)?;
+        top_down = false;
+        note_row_order(&cur, top_down);
+        start = cur.clone();
+    }
+    if p.rc_noise {
+        // NoiseXTerminator in Noise's place (0: none, and none of ours either).
+        if let Some(args) = rcastro::noise_args(p.rc_noise_strength * 0.01) {
+            before_denoise = Some(cur.clone());
+            cur = rcastro::run(rcastro::Tool::Noise, &cur, &args, stale)?;
+            top_down = false;
+            note_row_order(&cur, top_down);
+        }
+        q.denoise = 0.0;
+    } else if p.noise_ai && graxpert::ready() {
         before_denoise = Some(cur.clone());
         cur = graxpert::denoise(&cur, (p.noise_strength / 100.0).clamp(0.0, 1.0))?;
         note_row_order(&cur, top_down);
@@ -5321,8 +5429,8 @@ fn effective(path: &str, p: &StretchParams) -> Result<(String, StretchParams), S
     // or on a picture it can't work on (too few stars), the picture goes on as it is; the panel says why
     // (`astro_deblur_report`).
     let mut stars_of: Option<String> = None;
-    if p.deblur_stars > 0.0 {
-        if !starnet::ready() {
+    if p.deblur_stars > 0.0 && !p.rc_deblur {
+        if !p.can_separate() {
             sharpen::failed("Deblur works on the separated stars: it needs StarNet (the Stars group).".into());
         } else {
             let starless = stars::linear(&separated, &q, &|| false)?;
@@ -5340,9 +5448,9 @@ fn effective(path: &str, p: &StretchParams) -> Result<(String, StretchParams), S
     // HOO / Hubble (Chris, 9 Dec): the standard dual-band method (`hoo`), when StarNet is there. It's the
     // stretch itself (at the preset's sky brightness), so what follows only takes Blacks, Mids and Whites.
     // `hoo_quick` is the preview's first look while it runs (the simple HOO in `measure`).
-    if (p.palette == "hoo" || p.palette == "hubble") && !p.hoo_quick && starnet::ready() {
+    if (p.palette == "hoo" || p.palette == "hubble") && !p.hoo_quick && p.can_separate() {
         let starless = stars::linear(&cur, &q, &|| false)?;
-        let done = hoo::run(&cur, &starless, p.starnet_upsample, hoo::target_for(&p.preset), p.palette == "hubble", [p.ha_lift, p.oiii], p.hoo_vivid, p.hoo_boost, before_denoise.as_deref(), stars_of.as_deref())?;
+        let done = hoo::run(&cur, &starless, &p.separator(), hoo::target_for(&p.preset), p.palette == "hubble", [p.ha_lift, p.oiii], p.hoo_vivid, p.hoo_boost, before_denoise.as_deref(), stars_of.as_deref())?;
         note_row_order(&done, false);
         cur = done;
         q.palette = "done".into();
@@ -5385,7 +5493,7 @@ mod narrowband {
      */
     fn aligned(ha: &str, oiii: &str, sii: Option<&str>, out: &Path) -> Result<String, String> {
         let part = out.with_extension("part.fits");
-        let mut c = std::process::Command::new(crate::astro::seiza_bin());
+        let mut c = crate::astro::seiza_command();
         c.args(["color", "narrowband", "--normalization", "none", "--crop", "inscribed"]);
         c.arg("--ha").arg(ha).arg("--oiii").arg(oiii);
         match sii {
@@ -6060,16 +6168,17 @@ mod stars {
     /// stars found once are taken off its every setting again without StarNet (star light adds, linear).
     /// Not Deblur either: it comes after the separation.
     fn star_key(start: &str, q: &StretchParams) -> Result<String, String> {
-        Ok(format!("stars 3|{}|{}|{:.1}|{}", file_id(start)?, q.noise_ai, q.noise_strength, q.starnet_upsample))
+        let (ai, strength) = if q.rc_noise { ("nxt".to_string(), q.rc_noise_strength) } else { (q.noise_ai.to_string(), q.noise_strength) };
+        Ok(format!("stars 3|{}|{ai}|{strength:.1}|{}", file_id(start)?, q.separator()))
     }
 
-    fn out_path(input: &str, upsample: bool) -> Result<PathBuf, String> {
-        Ok(dir()?.join(format!("{}.fits", hash(&format!("starless linear 2|{}|{upsample}", file_id(input)?)))))
+    fn out_path(input: &str, separator: &str) -> Result<PathBuf, String> {
+        Ok(dir()?.join(format!("{}.fits", hash(&format!("starless linear 2|{}|{separator}", file_id(input)?)))))
     }
 
     /// The full-size starless copy of `input`, when it's made already.
     pub fn made(input: &str, q: &StretchParams) -> Option<String> {
-        let out = out_path(&noted(input).1, q.starnet_upsample).ok()?;
+        let out = out_path(&noted(input).1, &q.separator()).ok()?;
         out.is_file().then(|| out.to_string_lossy().to_string())
     }
 
@@ -6090,7 +6199,7 @@ mod stars {
     pub fn linear(input: &str, q: &StretchParams, stale: &dyn Fn() -> bool) -> Result<String, String> {
         let (start, sep) = noted(input);
         let input = sep.as_str();
-        let out = out_path(input, q.starnet_upsample)?;
+        let out = out_path(input, &q.separator())?;
         let stars = dir()?.join(format!("stars-{}.fits", hash(&star_key(&start, q)?)));
         let _g = RUN.lock().map_err(|e| e.to_string())?;
         if out.is_file() {
@@ -6108,7 +6217,7 @@ mod stars {
                 if stale() {
                     return Err(SUPERSEDED.into());
                 }
-                let s = starnet::starless_opts(&clipped, w, h, q.starnet_upsample, true)?;
+                let s = q.take_stars_off(&clipped, w, h)?;
                 graxpert::write_cached(&stars, &hoo::fits_bytes(&layer(&clipped, &s), w, h))?;
                 note_row_order(&stars.to_string_lossy(), false);
                 s
@@ -6136,7 +6245,7 @@ mod stars {
         let (start, sep) = noted(input);
         let input = sep.as_str();
         let (src, w, h, _, _) = source(input)?;
-        let k = format!("{}|{}", file_id(input)?, q.starnet_upsample);
+        let k = format!("{}|{}", file_id(input)?, q.separator());
         let sk = star_key(&start, q)?;
         let find = |v: &Mutex<Vec<(String, Pixels)>>, key: &str| v.lock().ok().and_then(|g| g.iter().find(|e| e.0 == key).map(|e| e.1.clone()));
         if let Some(s) = find(&SMALL, &k) {
@@ -6153,7 +6262,7 @@ mod stars {
                 if stale() {
                     return Err(SUPERSEDED.into());
                 }
-                let s = starnet::starless_opts(&clipped, w, h, q.starnet_upsample, true)?;
+                let s = q.take_stars_off(&clipped, w, h)?;
                 keep(&STARS_SMALL, sk, Arc::new(layer(&clipped, &s)));
                 s
             }
@@ -6257,14 +6366,15 @@ pub(crate) mod hoo {
     /// `stars_of`: the picture `starless` was separated from, when `input` isn't it (Deblur tightened the
     /// stars since): the stars to take off the stack before denoise are that picture's, as shot.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(input: &str, starless: &str, upsample: bool, target: f32, hubble: bool, lifts: [f32; 2], vivid: f32, boost: bool, before_denoise: Option<&str>, stars_of: Option<&str>) -> Result<String, String> {
+    pub fn run(input: &str, starless: &str, separator: &str, target: f32, hubble: bool, lifts: [f32; 2], vivid: f32, boost: bool, before_denoise: Option<&str>, stars_of: Option<&str>) -> Result<String, String> {
         let id = input_id(input)?;
         // Both from ×0.5 (Chris, 10 Dec: their sliders go below ×1.0 too).
         let lift = [lifts[0].clamp(0.5, 2.0), lifts[1].clamp(0.5, 2.0)];
         let pre_id = match before_denoise { Some(b) if b != input => Some(input_id(b)?), _ => None };
         let sat = saturation_from(vivid, base_for(boost));
+        // 14: the lifts ease into white (`ease_white`).
         // 13: Vivid joined the key, and results made while a moved Seestar stack read upside down are not reused.
-        let key = format!("hoo 13|{id}|{upsample}|{target:.4}|{hubble}|{:.3}|{:.3}|{sat:.3}|{pre_id:?}", lift[0], lift[1]);
+        let key = format!("hoo 14|{id}|{separator}|{target:.4}|{hubble}|{:.3}|{:.3}|{sat:.3}|{pre_id:?}", lift[0], lift[1]);
         let out = cache_path(&key)?;
         let neb = cache_path(&format!("{key}|nebula"))?;
         let _g = RUN.lock().map_err(|e| e.to_string())?;
@@ -6544,9 +6654,8 @@ pub(crate) mod hoo {
         out.par_chunks_mut(3).zip(nebula.par_chunks_mut(3)).enumerate().for_each(|(i, (out, nebula))| {
             let (ha_i, o3_i) = (curve(l.ha[i], used.ha), curve(l.o3[i], used.o3));
             // Each line lifted above the sky only (Ha: Chris 9 Dec, as OIII's): 1.0 leaves it as recorded.
-            let up = |x: f32, k: f32| if x > target { (target + k * (x - target)).min(1.0) } else { x };
-            let hs = up(ha_i, lift[0]);
-            let os = up(o3_i, lift[1]);
+            let hs = lift_above(ha_i, target, lift[0]);
+            let os = lift_above(o3_i, target, lift[1]);
             let g = if hubble { (hs + os) * 0.5 } else { os };
             let mut c = [hs, g, os];
             // Saturation, faded in from the sky up (a smoothstep over target..target + 0.15).
@@ -7583,6 +7692,50 @@ mod tests {
         }
         save("crop100", &encode(&c, cw, ch, 400).unwrap().0);
         println!("crop vs full render, worst difference (away from the crop's edge): {worst}");
+    }
+
+    /// Highlight protection: a lift changes nothing up to `EASE_FROM`, never reaches white below the top, keeps the
+    /// order of brightnesses, has no step where the easing starts, and no lift means no change.
+    #[test]
+    fn lifts_ease_into_white() {
+        let xs: Vec<f32> = (0..=1000).map(|i| i as f32 / 1000.0).collect();
+        for k in [1.0f32, 1.2, 1.5, 1.74, 2.0] {
+            for sky in [0.072f32, 0.12, 0.168] {
+                let mut last = -1.0;
+                for &x in &xs {
+                    let y = lift_above(x, sky, k);
+                    let straight = if x > sky { sky + k * (x - sky) } else { x };
+                    if straight <= EASE_FROM || k == 1.0 {
+                        assert!((y - straight).abs() < 1e-6, "k {k} x {x}: {y}, not {straight}");
+                    }
+                    assert!(y > last && (x == 0.0 || y - last < 0.0021), "k {k} x {x}: {last} then {y}");
+                    assert!(x >= 1.0 || y < 1.0, "k {k} x {x} is white");
+                    last = y;
+                }
+                assert!((last - 1.0).abs() < 1e-6);
+            }
+        }
+        // Whites, on a plain stretch and on a finished HOO: up keeps every step apart; 0 and down are as before.
+        let grey: Vec<f32> = xs.iter().flat_map(|&x| [x; 3]).collect();
+        for w in [0.0f32, 25.0, 50.0, 75.0, 100.0] {
+            for v in [stretch_with_levels(&Stretch::None, &grey, 50.0, 50.0, w), done_levels(&grey, 0.12, 50.0, 50.0, w)] {
+                let g = slider_white_gain(w);
+                for (i, q) in v.chunks_exact(3).enumerate() {
+                    assert!(i == 0 || q[0] > v[i * 3 - 3], "Whites {w}: step {i} lost");
+                    if g <= 1.0 || xs[i] * g < EASE_FROM {
+                        assert!((q[0] - xs[i] * g).abs() < 1e-4, "Whites {w}: {} at {}", q[0], xs[i]);
+                    }
+                }
+            }
+        }
+        // The mono lines' mix: the lift eases, a line at x1 is left as recorded.
+        let m = Mix { med: [0.25; 3], k: [1.5, 1.0, 1.0], base: 0.25, sho: true, blend: false, above_only: true };
+        let mut v = grey.clone();
+        apply_mix(&m, &mut v);
+        for (i, q) in v.chunks_exact(3).enumerate().skip(1) {
+            assert!(q[1] > v[i * 3 - 2] && q[1] <= 1.0 + 1e-6, "Ha step {i} lost");
+            assert!((q[2] - xs[i]).abs() < 1e-6, "OIII changed at {}", xs[i]);
+        }
     }
 
     /// HOO / Hubble (`hoo::make`): nothing clipped in a bright Ha cloud, the sky neutral, Hubble's Ha gold.
